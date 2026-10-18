@@ -1,11 +1,14 @@
 {
-  "name": "gt-attestation-backend",
-  "version": "1.0.0",
-  "private": true,
-  "engines": {
-    "node": ">=18"
-  },
-  "scripts": {
-    "test": "node test-nonce.js"
-  }
+    "name":  "gt-attestation-backend",
+    "version":  "1.0.0",
+    "private":  true,
+    "engines":  {
+                    "node":  "\u003e=18"
+                },
+    "scripts":  {
+                    "test":  "node test-nonce.js"
+                },
+    "dependencies":  {
+                         "redis":  "^4.7.0"
+                     }
 }
