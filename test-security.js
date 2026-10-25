@@ -107,6 +107,78 @@ function mockRes() {
   check('without platform headers, the proxy-appended XFF entry is used',
     clientIp({ headers: { 'x-forwarded-for': '9.9.9.9, 1.2.3.4' } }) === '1.2.3.4');
 
+  console.log('\n--- PlayFab session only after attestation ---');
+  {
+    const pf = require('./lib/playfab');
+    process.env.PLAYFAB_TITLE_ID = 'TEST1';
+    process.env.PLAYFAB_SECRET_KEY = 'k';
+    const accounts = new Map();      // serverCustomId -> playFabId
+    const legacy = { 'LEGACY-TICKET': 'OLDACCOUNT1' };
+    const claimed = new Set();
+    let created = 0;
+    global.fetch = async (url, opts) => {
+      const path = new URL(url).pathname.split('/').pop();
+      const body = JSON.parse(opts.body);
+      const ok = (data) => ({ ok: true, status: 200, json: async () => ({ code: 200, data }) });
+      const err = (error, errorCode) => ({ ok: false, status: 400, json: async () => ({ code: 400, error, errorCode }) });
+      if (opts.headers['X-SecretKey'] !== 'k') return err('NotAuthorized', 1074);
+      if (path === 'LoginWithServerCustomId') {
+        let id = accounts.get(body.ServerCustomId);
+        if (!id && !body.CreateAccount) return err('AccountNotFound', 1001);
+        if (!id) { id = 'NEW' + (++created); accounts.set(body.ServerCustomId, id); }
+        if (id === 'BANNEDACC') return err('AccountBanned', 1002);
+        return ok({ SessionTicket: 'ST-' + id, PlayFabId: id, NewlyCreated: false });
+      }
+      if (path === 'AuthenticateSessionTicket') {
+        const id = legacy[body.SessionTicket];
+        return id ? ok({ UserInfo: { PlayFabId: id }, IsSessionTicketExpired: false }) : err('InvalidSessionTicket', 1100);
+      }
+      if (path === 'GetUserAccountInfo') {
+        return ok({ UserInfo: { ServerCustomIdInfo: claimed.has(body.PlayFabId) ? { CustomId: 'x' } : null } });
+      }
+      if (path === 'LinkServerCustomId') {
+        accounts.set(body.ServerCustomId, body.PlayFabId); claimed.add(body.PlayFabId);
+        return ok({});
+      }
+      return err('Unexpected', 0);
+    };
+
+    let s = await pf.loginAttestedDevice('DEVICE-A', 'LEGACY-TICKET');
+    check('first attested login migrates the old account', s.ok && s.playFabId === 'OLDACCOUNT1' && s.unlinkLegacy === true, JSON.stringify(s));
+    s = await pf.loginAttestedDevice('DEVICE-A');
+    check('next login finds the same account without the old ticket', s.ok && s.playFabId === 'OLDACCOUNT1' && !s.unlinkLegacy, JSON.stringify(s));
+    s = await pf.loginAttestedDevice('DEVICE-B', 'LEGACY-TICKET');
+    check('an already-claimed old account is not taken over', s.ok && s.playFabId !== 'OLDACCOUNT1', JSON.stringify(s));
+    s = await pf.loginAttestedDevice('DEVICE-C', 'FORGED');
+    check('a forged old ticket just creates a new account', s.ok && s.playFabId.startsWith('NEW') && !s.unlinkLegacy, JSON.stringify(s));
+    accounts.set(pf.serverCustomIdFor('DEVICE-BAN'), 'BANNEDACC');
+    s = await pf.loginAttestedDevice('DEVICE-BAN');
+    check('a banned account is reported as banned', !s.ok && s.error === 'AccountBanned', JSON.stringify(s));
+    s = await pf.loginAttestedDevice('');
+    check('no attested device id, no session', !s.ok, JSON.stringify(s));
+    check('the server custom id does not contain the raw device id',
+      !pf.serverCustomIdFor('DEVICE-A').includes('DEVICE-A'));
+    delete process.env.PLAYFAB_TITLE_ID;
+    delete process.env.PLAYFAB_SECRET_KEY;
+  }
+
+  console.log('\n--- log redaction is on by default ---');
+  {
+    delete process.env.LOG_REDACT_SECRETS;
+    let posted = null;
+    process.env.LOG_WEBHOOK_URL = 'https://discord.com/api/webhooks/1/x';
+    global.fetch = async (url, opts) => { posted = opts.body; return { ok: true, status: 204, json: async () => ({}), text: async () => '' }; };
+    delete require.cache[require.resolve('./lib/webhookLog')];
+    const wh = require('./lib/webhookLog');
+    await wh.notify('t.event', 'INFO', { deviceId: 'ABC123DEVICE', nonce: 'NONCEVALUE', sessionTicket: 'TICKETVALUE', ok: 'visible' });
+    const text = String(posted || '');
+    check('device id redacted', !text.includes('ABC123DEVICE'), text.slice(0, 200));
+    check('nonce redacted', !text.includes('NONCEVALUE'));
+    check('session ticket redacted', !text.includes('TICKETVALUE'));
+    check('ordinary fields kept', text.includes('visible'));
+    delete process.env.LOG_WEBHOOK_URL;
+  }
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();

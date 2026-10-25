@@ -75,7 +75,8 @@ module.exports = async function handler(req, res) {
       console.warn('[challenge] WARNING: KV not configured; using in-memory nonce store. Not production-safe.');
       applab.warn('challenge.kv_missing', { sessionId, note: 'in-memory nonce store, not production-safe' });
     }
-    applab.info('challenge.issued', { sessionId, nonce, ip, ttl: config.nonceTtlSeconds, kv: kvConfigured() });
+    // The nonce itself is not logged: it is only useful to an attacker before it is used.
+    applab.info('challenge.issued', { sessionId, ip, ttl: config.nonceTtlSeconds, kv: kvConfigured() });
     return res.status(200).json({
       nonce,
       sessionId,

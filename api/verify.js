@@ -5,8 +5,13 @@
  * Meta, and returns a minimal verdict. The raw token and Meta's raw response
  * never leave this function.
  *
- * Body: { sessionId: string, nonce: string, token: string }
- * Returns: { verdict: string, reason: string, sessionId: string }
+ * Body: { sessionId: string, nonce: string, token: string, legacyTicket?: string }
+ * Returns: { verdict, reason, sessionId, access, playfab? }
+ *
+ * When the verdict is VERIFIED and PlayFab is configured, `playfab` carries a
+ * PlayFab session created server-side for the attested device (see
+ * lib/playfab.js). That is the ONLY way the game gets a PlayFab session, so a
+ * client that skips attestation cannot log in.
  */
 
 const { consumeNonce, kvConfigured } = require('../lib/nonceStore');
@@ -14,6 +19,7 @@ const { verifyWithMeta, evaluateClaims } = require('../lib/metaVerify');
 const { getConfig, VERDICT, isPassing } = require('../lib/policy');
 const wh = require('../lib/webhookLog');
 const { clientIp } = require('../lib/clientIp');
+const playfab = require('../lib/playfab');
 
 // Attestation diagnostics belong in the App Lab channel: the in-game failure
 // text tells players and operators to check exactly that log, so sending these
@@ -55,7 +61,7 @@ module.exports = async function handler(req, res) {
   }
 
   const config = getConfig();
-  const { sessionId, nonce, token } = req.body || {};
+  const { sessionId, nonce, token, legacyTicket } = req.body || {};
 
   // Input validation.
   if (typeof token !== 'string' || token.length < 20 || token.length > 8192) {
@@ -108,7 +114,7 @@ module.exports = async function handler(req, res) {
   }
   if (!claim.ok) {
     // An unknown/used nonce is a replay attempt or a bug. Either way: invalid.
-    applab.warn('verify.nonce_rejected', { sessionId, ip, reason: claim.reason, nonce });
+    applab.warn('verify.nonce_rejected', { sessionId, ip, reason: claim.reason });
     return res.status(400).json({ verdict: VERDICT.INVALID_ATTESTATION, reason: claim.reason });
   }
 
@@ -196,13 +202,53 @@ module.exports = async function handler(req, res) {
     device_integrity_state: result.claims.device_integrity_state,
     package_id: result.claims.package_id,
     version: result.claims.version,
-    nonce,
   });
 
-  return res.status(200).json({
+  const body = {
     verdict,
     reason,
     sessionId: sessionId || null,
     access: isPassing(verdict),
-  });
+  };
+
+  // 4. Passed: log the attested device into PlayFab, server-side.
+  if (isPassing(verdict) && playfab.configured()) {
+    const session = await playfab.loginAttestedDevice(result.claims.unique_id, legacyTicket);
+    applab.notify('verify.playfab_login', session.ok ? 'INFO' : 'WARN', {
+      sessionId,
+      ok: session.ok,
+      error: session.ok ? null : session.error,
+      newlyCreated: session.ok ? session.newlyCreated : null,
+      migrated: session.ok ? !!session.migrated : null,
+      playFabId: session.ok ? session.playFabId : null,
+    });
+    if (session.ok) {
+      body.playfab = {
+        ok: true,
+        sessionTicket: session.sessionTicket,
+        playFabId: session.playFabId,
+        entityToken: session.entityToken,
+        entityId: session.entityId,
+        entityType: session.entityType,
+        newlyCreated: session.newlyCreated,
+        unlinkLegacy: session.unlinkLegacy,
+      };
+    } else if (session.error === 'AccountBanned') {
+      body.playfab = {
+        ok: false,
+        error: 'AccountBanned',
+        errorMessage: session.errorMessage,
+        errorDetails: session.errorDetails,
+      };
+    } else {
+      // Attestation passed but no session could be made: the player cannot
+      // continue, so do not report access.
+      body.access = false;
+      body.verdict = VERDICT.UNAVAILABLE;
+      body.reason = 'PLAYFAB_' + String(session.error || 'LOGIN_FAILED').toUpperCase();
+      body.playfab = { ok: false, error: session.error || 'LoginFailed' };
+    }
+  }
+
+  return res.status(200).json(body);
 };
