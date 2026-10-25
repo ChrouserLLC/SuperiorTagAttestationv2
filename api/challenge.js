@@ -12,6 +12,15 @@ const crypto = require('crypto');
 const { issueNonce, kvConfigured } = require('../lib/nonceStore');
 const { getConfig, VERDICT } = require('../lib/policy');
 const wh = require('../lib/webhookLog');
+const { clientIp } = require('../lib/clientIp');
+
+// Nonce/attestation-flow diagnostics land in the App Lab channel alongside the
+// verify events, so one channel tells the whole story of a failed launch.
+const applab = {
+  info: (event, data) => wh.info(event, data, wh.channelUrl('applab')),
+  warn: (event, data) => wh.warn(event, data, wh.channelUrl('applab')),
+  error: (event, data) => wh.error(event, data, wh.channelUrl('applab')),
+};
 
 // Simple per-IP rate limit (in-memory; adequate for a single-region demo).
 const RATE_WINDOW_MS = 60_000;
@@ -33,17 +42,14 @@ function rateLimited(ip) {
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
-    wh.warn('challenge.bad_method', { remote: req.socket && req.socket.remoteAddress });
+    applab.warn('challenge.bad_method', { remote: req.socket && req.socket.remoteAddress });
     return res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
   }
 
-  const ip =
-    (req.headers['x-forwarded-for'] || '').toString().split(',')[0].trim() ||
-    req.socket?.remoteAddress ||
-    'unknown';
+  const ip = clientIp(req);
 
   if (rateLimited(ip)) {
-    wh.warn('challenge.rate_limited', { ip });
+    applab.warn('challenge.rate_limited', { ip });
     return res.status(429).json({ error: 'RATE_LIMITED' });
   }
 
@@ -55,7 +61,7 @@ module.exports = async function handler(req, res) {
 
   // Fail safe: never mint challenges we cannot verify.
   if (!config.metaAppId || !config.metaAppSecret) {
-    wh.error('challenge.server_not_configured', { sessionId, ip });
+    applab.error('challenge.server_not_configured', { sessionId, ip });
     return res.status(503).json({
       verdict: VERDICT.UNAVAILABLE,
       error: 'SERVER_NOT_CONFIGURED',
@@ -67,9 +73,9 @@ module.exports = async function handler(req, res) {
     if (!kvConfigured() && process.env.NODE_ENV === 'production') {
       // Loudly warn: in-memory nonces will not work across serverless instances.
       console.warn('[challenge] WARNING: KV not configured; using in-memory nonce store. Not production-safe.');
-      wh.warn('challenge.kv_missing', { sessionId, note: 'in-memory nonce store, not production-safe' });
+      applab.warn('challenge.kv_missing', { sessionId, note: 'in-memory nonce store, not production-safe' });
     }
-    wh.info('challenge.issued', { sessionId, nonce, ip, ttl: config.nonceTtlSeconds, kv: kvConfigured() });
+    applab.info('challenge.issued', { sessionId, nonce, ip, ttl: config.nonceTtlSeconds, kv: kvConfigured() });
     return res.status(200).json({
       nonce,
       sessionId,
@@ -77,7 +83,7 @@ module.exports = async function handler(req, res) {
     });
   } catch (err) {
     console.error('[challenge] nonce issue failed:', err && err.message);
-    wh.error('challenge.issue_failed', { sessionId, ip, error: err && err.message });
+    applab.error('challenge.issue_failed', { sessionId, ip, error: err && err.message });
     return res.status(503).json({
       verdict: VERDICT.UNAVAILABLE,
       error: 'NONCE_STORE_UNAVAILABLE',

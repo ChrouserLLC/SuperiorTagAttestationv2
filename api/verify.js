@@ -13,6 +13,17 @@ const { consumeNonce, kvConfigured } = require('../lib/nonceStore');
 const { verifyWithMeta, evaluateClaims } = require('../lib/metaVerify');
 const { getConfig, VERDICT, isPassing } = require('../lib/policy');
 const wh = require('../lib/webhookLog');
+const { clientIp } = require('../lib/clientIp');
+
+// Attestation diagnostics belong in the App Lab channel: the in-game failure
+// text tells players and operators to check exactly that log, so sending these
+// to the shared webhook would make that instruction a lie.
+const applab = {
+  info: (event, data) => wh.info(event, data, wh.channelUrl('applab')),
+  warn: (event, data) => wh.warn(event, data, wh.channelUrl('applab')),
+  error: (event, data) => wh.error(event, data, wh.channelUrl('applab')),
+  notify: (event, level, data) => wh.notify(event, level, data, wh.channelUrl('applab')),
+};
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX = 20;
@@ -36,13 +47,10 @@ module.exports = async function handler(req, res) {
     return res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
   }
 
-  const ip =
-    (req.headers['x-forwarded-for'] || '').toString().split(',')[0].trim() ||
-    req.socket?.remoteAddress ||
-    'unknown';
+  const ip = clientIp(req);
 
   if (rateLimited(ip)) {
-    wh.warn('verify.rate_limited', { ip });
+    applab.warn('verify.rate_limited', { ip });
     return res.status(429).json({ verdict: VERDICT.UNAVAILABLE, reason: 'RATE_LIMITED' });
   }
 
@@ -51,17 +59,38 @@ module.exports = async function handler(req, res) {
 
   // Input validation.
   if (typeof token !== 'string' || token.length < 20 || token.length > 8192) {
-    wh.warn('verify.bad_token', { sessionId, ip, tokenType: typeof token, tokenLen: typeof token === 'string' ? token.length : null });
+    // Log the SHAPE of the body we actually received. BAD_TOKEN is otherwise
+    // indistinguishable from "Meta returned junk", and the two have completely
+    // different fixes. Never log the token itself.
+    const shape = {
+      sessionId,
+      ip,
+      tokenType: typeof token,
+      tokenLen: typeof token === 'string' ? token.length : null,
+      bodyKeys: Object.keys(req.body || {}),
+      bodyType: Array.isArray(req.body) ? 'array' : typeof req.body,
+      rawBodyLen: typeof req.rawBody === 'string' ? req.rawBody.length : (req.rawBody ? req.rawBody.length : null),
+      rawBodyHead: typeof req.rawBody === 'string' ? req.rawBody.slice(0, 120) : null,
+      // Transport-level evidence. bodyKeys:[] means the parsed body was empty,
+      // which is either "client sent zero bytes" or "bytes arrived but were not
+      // parsed". Content-Length and Transfer-Encoding separate those two.
+      contentLength: req.headers['content-length'] || null,
+      contentType: req.headers['content-type'] || null,
+      transferEncoding: req.headers['transfer-encoding'] || null,
+      userAgent: (req.headers['user-agent'] || '').toString().slice(0, 80) || null,
+      rawBodyType: typeof req.rawBody,
+    };
+    applab.warn('verify.bad_token', shape);
     return res.status(400).json({ verdict: VERDICT.INVALID_ATTESTATION, reason: 'BAD_TOKEN' });
   }
   if (typeof nonce !== 'string' || nonce.length < 16) {
-    wh.warn('verify.bad_nonce', { sessionId, ip, nonceType: typeof nonce, nonceLen: typeof nonce === 'string' ? nonce.length : null });
+    applab.warn('verify.bad_nonce', { sessionId, ip, nonceType: typeof nonce, nonceLen: typeof nonce === 'string' ? nonce.length : null });
     return res.status(400).json({ verdict: VERDICT.INVALID_ATTESTATION, reason: 'BAD_NONCE' });
   }
 
   // Explicit dev bypass. Server-side, and only when explicitly enabled.
   if (config.devBypass) {
-    wh.warn('verify.dev_bypass', { sessionId, ip, note: 'returned VERIFIED without checking Meta' });
+    applab.warn('verify.dev_bypass', { sessionId, ip, note: 'returned VERIFIED without checking Meta' });
     return res.status(200).json({
       verdict: VERDICT.VERIFIED,
       reason: 'DEV_BYPASS',
@@ -79,27 +108,53 @@ module.exports = async function handler(req, res) {
   }
   if (!claim.ok) {
     // An unknown/used nonce is a replay attempt or a bug. Either way: invalid.
-    wh.warn('verify.nonce_rejected', { sessionId, ip, reason: claim.reason, nonce });
+    applab.warn('verify.nonce_rejected', { sessionId, ip, reason: claim.reason, nonce });
     return res.status(400).json({ verdict: VERDICT.INVALID_ATTESTATION, reason: claim.reason });
   }
 
   // 2. Verify with Meta.
   const result = await verifyWithMeta(token, config);
-  wh.info('verify.meta_result', {
+  applab.info('verify.meta_result', {
     sessionId,
     ip,
     ok: result.ok,
     reason: result.reason,
     status: result.status,
+    // Meta's own message ("success" / "invalid signature" / "token expired").
+    // Without it a rejection is indistinguishable from a response-shape change.
+    meta_message: result.metaMessage || null,
+    // Top-level keys of Meta's response. Keys only, never values.
+    response_keys: (result.bodyKeys || []).join(', ') || null,
     app_integrity_state: result.claims ? result.claims.app_integrity_state : null,
     device_integrity_state: result.claims ? result.claims.device_integrity_state : null,
     package_id: result.claims ? result.claims.package_id : null,
+    version: result.claims ? result.claims.version : null,
+    // Public certificate hash. Needed once to set EXPECTED_CERT_SHA256;
+    // never log the device unique_id next to it.
+    package_cert_sha256_digest:
+      result.claims && result.claims.package_cert_sha256_digest !== undefined
+        ? JSON.stringify(result.claims.package_cert_sha256_digest)
+        : null,
+    security_update_pending_days:
+      result.claims && result.claims.security_update_pending_days !== undefined
+        ? result.claims.security_update_pending_days
+        : null,
+    // Presence only. The unique_id is a device identifier; never log the value.
+    device_id_present: !!(result.claims && result.claims.unique_id),
   });
 
   if (!result.ok) {
     // Temporary failures -> UNAVAILABLE, subject to fail-open/closed policy.
-    const transient = ['META_TIMEOUT', 'META_UNREACHABLE', 'META_REJECTED'];
-    if (transient.includes(result.reason)) {
+    // Only failures that say nothing about the token count as transient. A
+    // 4xx META_REJECTED is Meta refusing THIS token (forged, malformed, wrong
+    // app); treating it as transient meant FAIL_MODE=open turned any garbage
+    // token into VERIFIED.
+    const transient =
+      result.reason === 'META_TIMEOUT' ||
+      result.reason === 'META_UNREACHABLE' ||
+      (result.reason === 'META_REJECTED' &&
+        (result.status === 429 || (typeof result.status === 'number' && result.status >= 500)));
+    if (transient) {
       const verdict = config.failMode === 'open' ? VERDICT.VERIFIED : VERDICT.UNAVAILABLE;
       return res.status(200).json({
         verdict,
@@ -128,15 +183,19 @@ module.exports = async function handler(req, res) {
   // exact app_integrity_state Meta returned. If that is not StoreRecognized the
   // client is blocked and no client-side change can fix it.
   const level = verdict === VERDICT.VERIFIED ? 'INFO' : 'WARN';
-  wh.notify(`verify.${verdict}`, level, {
+  applab.notify(`verify.${verdict}`, level, {
     sessionId,
     ip,
     verdict,
     reason,
     access: isPassing(verdict),
+    // Present on both success and failure paths, so this line alone says whether
+    // Meta accepted the token and what state it reported.
+    meta_message: result.metaMessage || null,
     app_integrity_state: result.claims.app_integrity_state,
     device_integrity_state: result.claims.device_integrity_state,
     package_id: result.claims.package_id,
+    version: result.claims.version,
     nonce,
   });
 

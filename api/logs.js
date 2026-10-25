@@ -18,14 +18,12 @@
  */
 
 const wh = require('../lib/webhookLog');
+const { clientIp } = require('../lib/clientIp');
 
 // channel name -> env var holding that channel's Discord webhook.
-const CHANNEL_ENV = {
-  general: 'LOG_WEBHOOK_GENERAL',
-  applab: 'LOG_WEBHOOK_APPLAB',
-  version: 'LOG_WEBHOOK_VERSION',
-  voice: 'LOG_WEBHOOK_VOICE',
-};
+// Shared with lib/webhookLog so the relay and the server handlers can never
+// disagree about where a channel lives.
+const CHANNEL_ENV = wh.CHANNEL_ENV;
 
 const LEVELS = new Set(['INFO', 'WARN', 'ERROR']);
 
@@ -49,11 +47,9 @@ function rateLimited(ip) {
 
 function resolveChannel(name) {
   const key = String(name || 'general').toLowerCase();
-  const envName = CHANNEL_ENV[key];
-  if (!envName) return { key: 'general', url: '' };
-  const url = String(process.env[envName] || '').trim();
-  // Fall back to the single shared webhook so a partial configuration still works.
-  return { key, url: url || String(process.env.LOG_WEBHOOK_URL || '').trim() };
+  // channelUrl already falls back to the shared webhook, so a partial
+  // configuration still delivers instead of silently dropping events.
+  return { key, url: wh.channelUrl(key) };
 }
 
 // Keep the payload bounded so this cannot be used as a free storage pipe.
@@ -94,10 +90,7 @@ module.exports = async function handler(req, res) {
     return res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
   }
 
-  const ip =
-    (req.headers['x-forwarded-for'] || '').toString().split(',')[0].trim() ||
-    req.socket?.remoteAddress ||
-    'unknown';
+  const ip = clientIp(req);
 
   if (rateLimited(ip)) {
     return res.status(429).json({ error: 'RATE_LIMITED' });
@@ -114,14 +107,20 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: 'NO_VALID_EVENTS' });
   }
 
-  // Fire and forget. The client's request must not wait on Discord, and a
-  // Discord outage must never turn into a client-visible error.
-  const sends = events.map((e) => {
+  // Fire and forget from the client's perspective, but send SEQUENTIALLY per
+  // destination. Posting a whole launch's events at one webhook concurrently is
+  // what trips Discord's ~5-per-2s limit, and every 429 there loses a log line.
+  const grouped = new Map();
+  for (const e of events) {
     const ch = resolveChannel(e.channel);
-    return wh.notify(e.event, e.level, e.fields, ch.url);
-  });
-
-  await Promise.allSettled(sends);
+    if (!grouped.has(ch.url)) grouped.set(ch.url, []);
+    grouped.get(ch.url).push(e);
+  }
+  for (const [url, group] of grouped) {
+    for (const e of group) {
+      await wh.notify(e.event, e.level, e.fields, url);
+    }
+  }
 
   // Report WHICH channels have a destination, never the destination itself.
   // Easy to set these env vars on the wrong Vercel project, and without this
