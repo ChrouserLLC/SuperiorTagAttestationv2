@@ -40,6 +40,8 @@ function rateLimited(ip) {
 }
 
 module.exports = async function handler(req, res) {
+  // A nonce is single-use and short-lived: no proxy or browser may cache it.
+  res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     applab.warn('challenge.bad_method', { remote: req.socket && req.socket.remoteAddress });
@@ -54,9 +56,14 @@ module.exports = async function handler(req, res) {
   }
 
   const config = getConfig();
+
+  // The session id becomes part of the KV key, so bound it instead of trusting
+  // the client: an unbounded string is both a storage and a log-injection risk.
+  const requestedSession =
+    typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
   const sessionId =
-    typeof req.body?.sessionId === 'string' && req.body.sessionId.length > 0
-      ? req.body.sessionId
+    requestedSession.length > 0 && requestedSession.length <= 128 && /^[A-Za-z0-9:_-]+$/.test(requestedSession)
+      ? requestedSession
       : crypto.randomUUID();
 
   // Fail safe: never mint challenges we cannot verify.

@@ -20,6 +20,7 @@ const { getConfig, VERDICT, isPassing } = require('../lib/policy');
 const wh = require('../lib/webhookLog');
 const { clientIp } = require('../lib/clientIp');
 const playfab = require('../lib/playfab');
+const { validateUserProof } = require('../lib/metaUser');
 
 // Attestation diagnostics belong in the App Lab channel: the in-game failure
 // text tells players and operators to check exactly that log, so sending these
@@ -48,6 +49,8 @@ function rateLimited(ip) {
 }
 
 module.exports = async function handler(req, res) {
+  // The verdict is per-request and must never be cached anywhere.
+  res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     return res.status(405).json({ error: 'METHOD_NOT_ALLOWED' });
@@ -61,7 +64,7 @@ module.exports = async function handler(req, res) {
   }
 
   const config = getConfig();
-  const { sessionId, nonce, token, legacyTicket } = req.body || {};
+  const { sessionId, nonce, token, legacyTicket, metaUserId, userProof } = req.body || {};
 
   // Input validation.
   if (typeof token !== 'string' || token.length < 20 || token.length > 8192) {
@@ -177,7 +180,19 @@ module.exports = async function handler(req, res) {
   }
 
   // 3. Apply our policy to Meta's claims.
-  const { verdict, reason } = evaluateClaims(result.claims, nonce, config);
+  let { verdict, reason } = evaluateClaims(result.claims, nonce, config);
+
+  // Meta recommends checking the token was created recently. The token must
+  // have been made after we issued its nonce (allowing for clock skew).
+  if (
+    verdict === VERDICT.VERIFIED &&
+    typeof result.claims.timestamp === 'number' &&
+    claim.record && typeof claim.record.issuedAt === 'number' &&
+    result.claims.timestamp * 1000 < claim.record.issuedAt - 120000
+  ) {
+    verdict = VERDICT.INVALID_ATTESTATION;
+    reason = 'TOKEN_OLDER_THAN_NONCE';
+  }
 
   // Log the decision, not the token.
   console.log(
@@ -213,7 +228,18 @@ module.exports = async function handler(req, res) {
 
   // 4. Passed: log the attested device into PlayFab, server-side.
   if (isPassing(verdict) && playfab.configured()) {
-    const session = await playfab.loginAttestedDevice(result.claims.unique_id, legacyTicket);
+    // Key the account on the Meta user ID when Meta confirms it. The attested
+    // unique_id is refreshed by Meta every 30 days, so it is only a fallback.
+    let confirmedUserId = null;
+    if (metaUserId !== undefined || userProof !== undefined) {
+      const user = await validateUserProof(String(metaUserId || ''), userProof, config);
+      if (user.ok) confirmedUserId = String(metaUserId);
+      applab.notify('verify.user_proof', user.ok ? 'INFO' : 'WARN', { sessionId, ok: user.ok, reason: user.reason });
+    } else {
+      applab.warn('verify.no_user_proof', { sessionId, note: 'old client; account keyed on the 30-day device ID' });
+    }
+
+    const session = await playfab.loginAttestedDevice(result.claims.unique_id, legacyTicket, confirmedUserId);
     applab.notify('verify.playfab_login', session.ok ? 'INFO' : 'WARN', {
       sessionId,
       ok: session.ok,

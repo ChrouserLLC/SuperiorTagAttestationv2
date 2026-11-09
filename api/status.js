@@ -8,6 +8,11 @@
 const { runAllChecks } = require('../lib/health');
 const wh = require('../lib/webhookLog');
 
+// Health failures are attestation-adjacent, so they share the App Lab channel.
+const applab = {
+  error: (event, data) => wh.error(event, data, wh.channelUrl('applab')),
+};
+
 module.exports = async function handler(req, res) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.setHeader('Allow', 'GET, HEAD');
@@ -29,12 +34,12 @@ module.exports = async function handler(req, res) {
       const failing = (result.checks || [])
         .filter((c) => !c.ok)
         .map((c) => ({ id: c.id, detail: c.detail, critical: c.critical }));
-      wh.error('status.unhealthy', { status: result.status, failing });
+      applab.error('status.unhealthy', { status: result.status, failing });
     }
 
     return res.status(httpStatus).json(result);
   } catch (err) {
-    wh.error('status.threw', { error: err && err.message });
+    applab.error('status.threw', { error: err && err.message });
     return res.status(503).json({
       status: 'ERROR',
       checks: [],
