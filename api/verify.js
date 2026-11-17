@@ -48,6 +48,40 @@ function rateLimited(ip) {
   return entry.count > RATE_MAX;
 }
 
+// Who is on a non-App-Lab build: their PlayFab account (from the old session ticket the
+// game sends along), Meta user ID, and what Meta said about the APK. The session ticket is
+// shortened so the channel can't be used to log in as the player.
+async function reportNotOnAppLab({ sessionId, ip, reason, claims, legacyTicket, metaUserId }) {
+  let playFabId = null, displayName = null, ticketExpired = null;
+  if (playfab.configured() && typeof legacyTicket === 'string' && legacyTicket.length > 0 && legacyTicket.length < 4096) {
+    try {
+      const auth = await playfab.serverCall('AuthenticateSessionTicket', { SessionTicket: legacyTicket });
+      if (auth.ok && auth.data && auth.data.UserInfo) {
+        playFabId = auth.data.UserInfo.PlayFabId || null;
+        displayName = (auth.data.UserInfo.TitleInfo && auth.data.UserInfo.TitleInfo.DisplayName) || null;
+        ticketExpired = !!auth.data.IsSessionTicketExpired;
+      }
+    } catch (e) { /* still report what we have */ }
+  }
+  const ticket = typeof legacyTicket === 'string' && legacyTicket.length > 0
+    ? legacyTicket.slice(0, 12) + '...' + legacyTicket.slice(-4) + ' (' + legacyTicket.length + ' chars)'
+    : null;
+  await wh.notify('player.not_on_applab', 'WARN', {
+    playFabId,
+    displayName,
+    metaUserId: metaUserId ? String(metaUserId) : null,
+    session_ticket_short: ticket,
+    session_ticket_expired: ticketExpired,
+    reason,
+    app_integrity_state: claims ? claims.app_integrity_state : null,
+    device_integrity_state: claims ? claims.device_integrity_state : null,
+    package_id: claims ? claims.package_id : null,
+    version: claims ? claims.version : null,
+    sessionId: sessionId || null,
+    ip,
+  }, wh.channelUrl('notapplab'));
+}
+
 module.exports = async function handler(req, res) {
   // The verdict is per-request and must never be cached anywhere.
   res.setHeader('Cache-Control', 'no-store');
@@ -218,6 +252,11 @@ module.exports = async function handler(req, res) {
     package_id: result.claims.package_id,
     version: result.claims.version,
   });
+
+  // Not the App Lab build (a sideloaded / modified APK): report who it is to #not-on-applab.
+  if (verdict === VERDICT.UNRECOGNIZED_APPLICATION) {
+    await reportNotOnAppLab({ sessionId, ip, reason, claims: result.claims, legacyTicket, metaUserId });
+  }
 
   const body = {
     verdict,
