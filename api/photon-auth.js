@@ -22,6 +22,9 @@
  *   6. the account has no active PlayFab ban
  *   7. the account passed Meta attestation recently (recorded by /api/verify)
  *   8. the client version is the current one or at/above MinVersion (title data)
+ *   9. when the game sent one, the Meta user proof (Nonce + MetaUserId) is real
+ *
+ * The PlayFab ID may be left out (as Gorilla Tag does): the ticket alone says who it is.
  *
  * Photon's contract: always HTTP 200 with JSON. ResultCode 1 = let in (UserId is the
  * verified PlayFab ID), 2 = rejected (Message is shown to the client in
@@ -42,7 +45,9 @@
 
 const crypto = require('crypto');
 const playfab = require('../lib/playfab');
-const { attestedAt } = require('../lib/nonceStore');
+const { attestedAt, putFlag, hasFlag } = require('../lib/nonceStore');
+const { validateUserProof } = require('../lib/metaUser');
+const { getConfig } = require('../lib/policy');
 const wh = require('../lib/webhookLog');
 
 const applab = {
@@ -54,9 +59,32 @@ const deps = {
   serverCall: (path, body) => playfab.serverCall(path, body),
   attestedAt: (id) => attestedAt(id),
   checkPhotonToken: defaultCheckPhotonToken,
+  checkMetaProof: defaultCheckMetaProof,
   log: (event, level, data) => applab.notify(event, level, data),
   now: () => Date.now(),
 };
+
+// A Meta user proof confirmed once is accepted again for this long: Photon asks 2-3
+// times per connect, and Meta may only confirm a proof once.
+const PROOF_OK_SECONDS = 10 * 60;
+
+/**
+ * The game adds a fresh Meta user proof ("Nonce", from Users.GetUserProof) and the Meta
+ * user ID to every Photon connect, the same way Gorilla Tag sends its platform nonce.
+ * Asking Meta proves a real Meta account is behind this connection right now (attestation
+ * only proves it within the last day). Returns {ok} or {ok:false, reason, unreachable}.
+ */
+async function defaultCheckMetaProof(metaUserId, proof) {
+  const remembered = 'metaproof:' + metaUserId + ':' + proof;
+  if (await hasFlag(remembered)) return { ok: true };
+  const result = await validateUserProof(metaUserId, proof, getConfig());
+  if (result.ok) {
+    await putFlag(remembered, PROOF_OK_SECONDS);
+    return { ok: true };
+  }
+  const unreachable = /TIMEOUT|UNREACHABLE|HTTP_5|MISSING_CREDENTIALS/.test(result.reason || '');
+  return { ok: false, reason: result.reason, unreachable };
+}
 
 const PLAYFAB_ID = /^[0-9A-F]{12,20}$/i;
 const RESULT_OK = 1;
@@ -207,11 +235,12 @@ async function handler(req, res) {
   const userId = str(body.UserId, 64);
   const ticket = str(body.Ticket, 4096);
   const token = str(q.token, 4096) || str(body.Token, 4096);
-  const claimed = (username || userId).toUpperCase();
-  if (!claimed || !ticket || !token) {
+  // Like Gorilla Tag, the ID may be left out entirely: then it comes from the ticket alone.
+  let claimed = (username || userId).toUpperCase();
+  if (!ticket || !token) {
     return reply(res, { ResultCode: RESULT_MISSING, Message: 'MISSING_PARAMETERS' });
   }
-  if (!PLAYFAB_ID.test(claimed)) return reject(res, 'BAD_USER_ID');
+  if (claimed && !PLAYFAB_ID.test(claimed)) return reject(res, 'BAD_USER_ID');
   if (username && userId && username.toUpperCase() !== userId.toUpperCase()) {
     await deps.log('photon.id_mismatch', 'WARN', { username, userId });
     return reject(res, 'ID_MISMATCH');
@@ -222,9 +251,11 @@ async function handler(req, res) {
   const appId = str(body.AppId, 32);
   if (titleId && appId && appId.toUpperCase() !== titleId.toUpperCase()) return reject(res, 'WRONG_TITLE');
 
-  if (tooManyFailures(claimed)) return reject(res, 'TOO_MANY_ATTEMPTS');
+  // Failures are counted per account, or per ticket when no ID was sent.
+  const who = claimed || ('ticket:' + hash(ticket).slice(0, 16));
+  if (tooManyFailures(who)) return reject(res, 'TOO_MANY_ATTEMPTS');
 
-  const cacheKey = hash(claimed, ticket, token);
+  const cacheKey = hash(who, ticket, token);
   const cached = okCache.get(cacheKey);
   if (cached && deps.now() - cached.at < OK_CACHE_MS) return reply(res, cached.body);
 
@@ -240,18 +271,19 @@ async function handler(req, res) {
       await deps.log('photon.playfab_unavailable', 'ERROR', { playFabId: claimed, error: auth.error });
       return reject(res, 'AUTH_SERVICE_UNAVAILABLE');
     }
-    noteFailure(claimed);
-    await deps.log('photon.reject', 'WARN', { playFabId: claimed, reason: 'INVALID_TICKET', error: auth.error });
+    noteFailure(who);
+    await deps.log('photon.reject', 'WARN', { playFabId: claimed || null, reason: 'INVALID_TICKET', error: auth.error });
     return reject(res, 'INVALID_TICKET');
   }
   const info = (auth.data && auth.data.UserInfo) || {};
   const realId = String(info.PlayFabId || '').toUpperCase();
   if (auth.data && auth.data.IsSessionTicketExpired) {
-    noteFailure(claimed);
+    noteFailure(who);
     return reject(res, 'SESSION_EXPIRED');
   }
+  if (!claimed && realId) claimed = realId; // no ID sent: the ticket says who it is
   if (!realId || realId !== claimed) {
-    noteFailure(claimed);
+    noteFailure(who);
     await deps.log('photon.reject', 'WARN', { playFabId: claimed, ticketOwner: realId || null, reason: 'SPOOF_DETECTED' });
     return reject(res, 'SPOOF_DETECTED');
   }
@@ -289,6 +321,20 @@ async function handler(req, res) {
     const clientVersion = str(body.ClientVersion, 64) || str(body.AppVersion, 64);
     const v = versionAllowed(clientVersion, await titleVersions());
     if (!v.ok) problems.push(v.reason);
+
+    // 9. A real Meta account is behind this connect right now. Only when the game sent a
+    //    proof (Quest builds do; Editor and PC don't): a missing proof is not a problem,
+    //    a forged one is. If Meta can't be reached it's only logged.
+    const proof = str(body.Nonce, 1024);
+    const metaUserId = str(body.MetaUserId, 32);
+    if (proof && metaUserId) {
+      const meta = await deps.checkMetaProof(metaUserId, proof);
+      if (!meta.ok && meta.unreachable) {
+        await deps.log('photon.meta_unavailable', 'WARN', { playFabId: realId, reason: meta.reason });
+      } else if (!meta.ok) {
+        problems.push('META_PROOF_INVALID');
+      }
+    }
   }
 
   if (problems.length) {

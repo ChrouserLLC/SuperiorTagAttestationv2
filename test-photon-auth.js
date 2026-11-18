@@ -70,6 +70,11 @@ deps.checkPhotonToken = async (id, token) => {
   return world.goodTokens[id] === token ? { ok: true } : { ok: false, reason: 'PLAYFAB_SAID_NO' };
 };
 deps.log = async (event, level, data) => { world.logs.push({ event, level, data }); };
+deps.checkMetaProof = async (metaUserId, proof) => {
+  world.proofChecks = (world.proofChecks || 0) + 1;
+  if (world.metaDown) return { ok: false, reason: 'META_USER_TIMEOUT', unreachable: true };
+  return proof === 'real-proof-' + metaUserId ? { ok: true } : { ok: false, reason: 'USER_PROOF_INVALID' };
+};
 
 function req({ secret = 'test-secret', username = PLAYER, token = 'good-token', body = {}, method = 'POST' } = {}) {
   const query = {};
@@ -124,7 +129,9 @@ async function call(opts) {
   r = await call({ body: { Ticket: undefined } });
   check('missing ticket -> ResultCode 3', r.body.ResultCode === 3, r.body);
   r = await call({ username: null, body: { UserId: undefined } });
-  check('missing user ID -> ResultCode 3', r.body.ResultCode === 3, r.body);
+  check('no user ID at all: identity comes from the ticket (Gorilla Tag style)', r.body.ResultCode === 1 && r.body.UserId === PLAYER, r.body);
+  r = await call({ username: null, body: { UserId: undefined, Ticket: 'made-up' } });
+  check('no user ID and a fake ticket: rejected', r.body.Message === 'INVALID_TICKET', r.body);
   r = await call({ token: null });
   check('missing token -> ResultCode 3', r.body.ResultCode === 3, r.body);
   r = await call({ username: 'not a playfab id!' , body: { UserId: 'not a playfab id!' } });
@@ -216,6 +223,30 @@ async function call(opts) {
   world.bannedAccounts.DE0DE0DE0DE00001 = { Active: true };
   r = await call({ username: 'DE0DE0DE0DE00001', token: 'dev-token', body: { UserId: 'DE0DE0DE0DE00001', Ticket: 'dev-ticket' } });
   check('enforce: a banned dev account is still rejected', r.body.Message === 'BANNED', r.body);
+
+  console.log('\n--- Meta user proof (nonce) ---');
+  resetWorld();
+  process.env.PHOTON_AUTH_MODE = 'enforce';
+  r = await call({ body: { Nonce: 'real-proof-12345678', MetaUserId: '12345678' } });
+  check('enforce: real Meta proof let in', r.body.ResultCode === 1, r.body);
+  resetWorld();
+  process.env.PHOTON_AUTH_MODE = 'enforce';
+  r = await call({ body: { Nonce: 'forged-proof', MetaUserId: '12345678' } });
+  check('enforce: forged Meta proof rejected', r.body.ResultCode === 2 && r.body.Message === 'META_PROOF_INVALID', r.body);
+  resetWorld();
+  r = await call({ body: { Nonce: 'forged-proof', MetaUserId: '12345678' } });
+  check('monitor: forged Meta proof only logged', r.body.ResultCode === 1 && world.logs.some((l) => /META_PROOF_INVALID/.test(JSON.stringify(l.data))), r.body);
+  resetWorld();
+  process.env.PHOTON_AUTH_MODE = 'enforce';
+  r = await call();
+  check('enforce: no proof sent (Editor / PC) is fine', r.body.ResultCode === 1 && !world.proofChecks, r.body);
+  resetWorld();
+  process.env.PHOTON_AUTH_MODE = 'enforce';
+  world.metaDown = true;
+  r = await call({ body: { Nonce: 'real-proof-12345678', MetaUserId: '12345678' } });
+  check('enforce: Meta unreachable does not lock players out', r.body.ResultCode === 1, r.body);
+  check('enforce: but it is logged', world.logs.some((l) => l.event === 'photon.meta_unavailable'));
+  check('logs never contain the proof', !JSON.stringify(world.logs).includes('real-proof'));
 
   console.log('\n--- outages ---');
   resetWorld();
