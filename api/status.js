@@ -8,9 +8,10 @@
 const { runAllChecks } = require('../lib/health');
 const wh = require('../lib/webhookLog');
 
-// Health failures are attestation-adjacent, so they share the App Lab channel.
-const applab = {
-  error: (event, data) => wh.error(event, data, wh.channelUrl('applab')),
+// Health failures are the backend's OWN operations, so they go to the Vercel
+// ops channel (channelUrl('vercel'), which falls back to the shared webhook).
+const ops = {
+  error: (event, data) => wh.error(event, data, wh.channelUrl('vercel')),
 };
 
 module.exports = async function handler(req, res) {
@@ -34,12 +35,12 @@ module.exports = async function handler(req, res) {
       const failing = (result.checks || [])
         .filter((c) => !c.ok)
         .map((c) => ({ id: c.id, detail: c.detail, critical: c.critical }));
-      applab.error('status.unhealthy', { status: result.status, failing });
+      ops.error('status.unhealthy', { status: result.status, failing });
     }
 
     return res.status(httpStatus).json(result);
   } catch (err) {
-    applab.error('status.threw', { error: err && err.message });
+    ops.error('status.threw', { error: err && err.message });
     return res.status(503).json({
       status: 'ERROR',
       checks: [],
