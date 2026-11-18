@@ -14,7 +14,10 @@
  * client that skips attestation cannot log in.
  */
 
-const { consumeNonce, kvConfigured } = require('../lib/nonceStore');
+const { consumeNonce, kvConfigured, markAttested } = require('../lib/nonceStore');
+
+// How long a passed attestation lets the account into Photon (seconds).
+const ATTESTED_TTL_SECONDS = Number(process.env.ATTESTED_TTL_SECONDS) > 0 ? Number(process.env.ATTESTED_TTL_SECONDS) : 26 * 3600;
 const { verifyWithMeta, evaluateClaims } = require('../lib/metaVerify');
 const { getConfig, VERDICT, isPassing } = require('../lib/policy');
 const wh = require('../lib/webhookLog');
@@ -288,6 +291,9 @@ module.exports = async function handler(req, res) {
       playFabId: session.ok ? session.playFabId : null,
     });
     if (session.ok) {
+      // Photon only lets in accounts recorded here (api/photon-auth.js). Kept a bit
+      // longer than a PlayFab session (24 h) so a long play session isn't cut off.
+      await markAttested(session.playFabId, ATTESTED_TTL_SECONDS);
       body.playfab = {
         ok: true,
         sessionTicket: session.sessionTicket,

@@ -6,7 +6,7 @@
                     "node":  "\u003e=18"
                 },
     "scripts":  {
-                    "test":  "node test-nonce.js \u0026\u0026 node test-security.js"
+                    "test":  "node test-nonce.js \u0026\u0026 node test-security.js \u0026\u0026 node test-photon-auth.js"
                 },
     "dependencies":  {
                          "redis":  "^4.7.0"
